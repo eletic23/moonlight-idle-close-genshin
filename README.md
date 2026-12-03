@@ -1,17 +1,25 @@
 # Moonlight 闲置时关闭原神
 
-> 手机锁屏、划掉 Moonlight 之后，电脑自动退出原神，并把停在黑屏的物理显示器点亮。
+> 手机锁屏、划掉 Moonlight 就去忙别的了，忘了主机还在跑——脚本会自动退出原神，并把停在黑屏的物理显示器点亮。
 > Windows 10/11 · PowerShell 7 · Sunshine（V+ / Foundation Sunshine fork）
 >
 > 注意：判定依据是 **Moonlight 串流断开**，不是电脑键鼠空闲——原因见[为什么不用键鼠闲置](#为什么不用键鼠闲置)。
 
 ## 它解决什么问题
 
-用 Moonlight 串流玩原神，人走开时的典型状态是：手机锁屏或后台划掉 App → 串流断开 → 电脑没人操作，原神继续挂在后台烧显卡，物理显示器还停在"息屏串流"的黑屏状态，得自己走回来按一下键盘。
+真实场景大概是这样：
 
-**如果你开了 V+ 的「保持连接并播放声音」，问题更别扭**：手机划掉 App 后 Sunshine 确实记录了 `CLIENT DISCONNECTED`，但它不会走显示恢复流程——物理屏保持黑屏，只有回到客户端手动点「断开连接」才会亮。
+你在手机上用 Moonlight 串流玩原神，玩到一半有事要走——接个电话、下楼拿快递、被叫去干别的。顺手锁了手机屏，或者把 App 从后台划掉，然后就走了。
 
-这个脚本监听 Sunshine 的断连事件，断连满 10 分钟后：优雅退出原神 → 超时强杀 → 主动唤醒物理屏。全程无窗口，开机自启。
+**麻烦在于你忘了电脑那头还在跑。**
+
+手机这边看着「已经关了」：没画面、没声音。但主机上原神照样全速运行，显卡持续满载、风扇一直转，物理显示器还停在「息屏串流」的黑屏状态。等你回来，面对的是一台黑屏却在呼呼吹风的机器——得先按键盘把屏幕点亮，再自己去找窗口关游戏。
+
+放着不管的代价：一整晚的空转电费、无谓的硬件磨损，以及系统更新重启时的那次强制退出。
+
+**如果开了 V+ 的「保持连接并播放声音」，还多一层别扭**：手机划掉 App 后 Sunshine 确实记了 `CLIENT DISCONNECTED`，但它不走显示恢复流程——物理屏保持黑屏，只有回客户端手动点「断开连接」才会亮。
+
+这个脚本替你记着这件事：监听 Sunshine 的断连事件，断连满 10 分钟后——优雅退出原神 → 超时强杀 → 主动唤醒物理屏。全程无窗口，开机自启。你不需要记得关，它替你记着。
 
 ## 效果
 
@@ -30,10 +38,10 @@ sequenceDiagram
     participant W as watcher (pwsh)
     participant G as 原神
     participant D as 物理显示器
-    P->>S: 锁屏 / 划掉 App
+    P->>S: 锁屏 / 划掉 App 走开
     S->>S: 写 CLIENT DISCONNECTED
     W->>S: 每 30s 读日志
-    Note over W: 断连 > 10 分钟<br/>无新连接 且 原神在跑
+    Note over W: 断连 > 10 分钟<br/>无新连接 且 有断连前已启动的原神
     W->>G: CloseMainWindow() → 等 15s → Kill()
     W->>D: WM_SYSCOMMAND / SC_MONITORPOWER -1
 ```
@@ -151,6 +159,28 @@ SendMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1)
 | 原神 CPU 占用 | 挂机时也满载（实测约 1.6 核） |
 | `schtasks /SC ONIDLE` | 逻辑死结：游戏在跑时 CPU 高，系统永不判空闲 |
 
+## 与现有方案的关系
+
+这个需求不是没人碰过，机制层面已有先例。区别主要在触发策略和收尾动作，先列清楚，免得重复造轮子。
+
+| 项目 | 触发 | 动作 | 平台 | 与本项目的差异 |
+|---|---|---|---|---|
+| [Nonary/PlayNiteWatcher](https://github.com/Nonary/PlayNiteWatcher)（182★） | 游戏进程退出 | 结束串流会话 | Windows / PowerShell | **方向相反**：它是「游戏关 → 断串流」，本项目是「断串流 → 关游戏」。它解决的是 detached command 无法被 Sunshine 监控的问题，不处理客户端异常掉线 |
+| [Nonary/vibeshine](https://github.com/Nonary/vibeshine)（623★） | 同上 | 同上 | Sunshine 分支（C++） | 把上面那套做进 Web UI，不需要外部脚本。同样没覆盖「客户端掉线后主机怎么办」 |
+| [SunshineAutomationSuite](https://github.com/patrick-theprogrammer/SunshineAutomationSuite)（5★，2023 后停更） | 串流开始 / 结束 | 切换分辨率、音频设备、显示器 | Windows / PowerShell | 思路最接近「串流状态机」，但动作是改系统设置（prep / undo），不关游戏、不唤醒物理屏 |
+| [KaiStarkk/sunshine-watchdog.sh](https://gist.github.com/KaiStarkk/d6a6cb2b1b45bf18ab626c5be2ac60d6)（gist） | `tail -F` 监听 `CLIENT DISCONNECTED` | `POST /api/apps/close` | Linux / bash | **触发机制与本项目相同**，但断连即关，没有延迟、没有重连撤销；目标是触发 undo prep-cmd，不处理物理屏 |
+| [ps-sunshine-terminate-idle](https://github.com/yasuoiwakura/ps-sunshine-terminate-idle)（0★） | RAM 占用推断是否在串流 | 杀 `sunshine.exe` | Windows / PowerShell | 关的是串流服务不是游戏；靠内存占用猜状态比较脆；作者自述是实验品 |
+| [LizardByte discussion #893](https://github.com/orgs/LizardByte/discussions/893) | — | — | — | 官方功能请求（`session_disconnect_timeout` / `terminate_on_disconnect`），尚未实现。请求者把「监听日志里的 `CLIENT DISCONNECTED`」列为可行的 workaround |
+
+所以本项目**不是全新的机制**，价值在下面这几个别处没有的组合：
+
+1. **断连后延迟判定，且重连可撤销**。现存方案都是断连立即动手。手机切后台、Wi-Fi 抖一下、V+ 短暂重连，都会瞬间触发——对一个"要关掉正在跑的游戏"的动作来说太激进。
+2. **只关断连前已启动的进程**。没找到先例。它顺便解决了"关掉后本地重开又被关"这个缺陷，而且不需要落盘状态。
+3. **结束后唤醒物理屏**。没找到任何方案做这件事——它们大多面向虚拟显示器（`ensure_secondary`），主机本来就没有物理屏要救。
+4. **面向 Windows 的完整闭环**：检测、延迟、优雅关闭、唤醒、单实例、运行日志、54 项测试，是一个装完就能用的计划任务，而不是一段示例。
+
+如果你只想要"结束会话让 undo 命令生效"，[那个 gist](https://gist.github.com/KaiStarkk/d6a6cb2b1b45bf18ab626c5be2ac60d6) 更直接。它用 Sunshine 官方的 `/api/apps/close` 而不是杀进程，好处是不必知道游戏进程名。代价是要在本地存 Web UI 凭据，而且只能关「由 Sunshine 启动的 app」——本项目对本地直接启动的游戏同样有效。
+
 ## 验证与排障
 
 运行日志默认在脚本同目录的 `stream-close-watcher.log`，只有 6 种行：
@@ -189,6 +219,7 @@ Get-ScheduledTaskInfo -TaskName StreamCloseGenshin | Select-Object LastRunTime, 
 - **唤醒不保证成功**。`SC_MONITORPOWER` 是广播，无法拿到结果。
 - **不保存游戏进度**。原神自动存档，但正在过场动画 / 联机时被关可能丢一点进度。阈值别设太短。
 - **手动点「断开连接」也会触发**。脚本不区分"手机划掉"和"主动断开"，两者都算断连。
+- **断连后转头在电脑前接着玩，也会被关**。判定只看"断连满阈值"和"有断连前就启动的进程"。你从手机切回本地显示器继续玩，原神进程启动时间仍早于断连时刻，到点照样关。人在电脑前时把阈值调大，或先 `Stop-ScheduledTask`。
 - **Sunshine 崩溃不写日志 → 不触发**。
 - **重载必须走 `-Action install`**。手动 `Stop-ScheduledTask` 可能残留旧进程，它占住单实例锁会让新实例直接退出，任务看着是 Running 但没人轮询。
 
