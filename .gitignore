@@ -1,0 +1,18 @@
+# 运行产物：含本机运行时间线，不进仓库
+stream-close-watcher.log
+*.log
+!tests/fixtures/*.log
+# 测试运行时会重新生成这个文件，不是固定样本
+tests/fixtures/watcher-test.log
+
+# 本地备份与归档目录
+backup-*/
+.trash/
+
+# 工作区工具目录
+.workbuddy/
+
+# PowerShell / 编辑器杂项
+*.tmp
+.vscode/
+.idea/

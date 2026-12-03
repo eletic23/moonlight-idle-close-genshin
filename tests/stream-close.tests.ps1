@@ -1,0 +1,184 @@
+<#
+测试：串流断开后自动关闭原神
+接缝：Get-LastDisconnectTime / Test-ShouldCloseOnDisconnect / Get-GenshinProcesses / Invoke-GameClose
+运行：pwsh -NoProfile -File tests/stream-close.tests.ps1
+退出码：0 = 全绿，1 = 有失败
+#>
+$ErrorActionPreference = 'Stop'
+$script:failures = 0
+$script:passes = 0
+
+function Assert-Equal {
+    param($Expected, $Actual, [string]$Name)
+    if ($Expected -eq $Actual) {
+        $script:passes++
+        Write-Host "PASS  $Name"
+    } else {
+        $script:failures++
+        Write-Host "FAIL  $Name | expected=<$Expected> actual=<$Actual>"
+    }
+}
+
+$scriptFile = Join-Path $PSScriptRoot '..\stream-close-genshin.ps1'
+if (-not (Test-Path $scriptFile)) {
+    Write-Host "RED   script not found: $scriptFile"
+    exit 1
+}
+. $scriptFile
+
+# --- 接缝 1：解析 Sunshine 日志里的最后一次 CLIENT DISCONNECTED ---
+$logPath = Join-Path $PSScriptRoot 'fixtures\sunshine-sample.log'
+$fixtureDir = Split-Path -Parent $logPath
+if (-not (Test-Path $fixtureDir)) { New-Item -ItemType Directory -Force -Path $fixtureDir | Out-Null }
+
+@'
+[2026-12-03 08:10:00.000]: Info: CLIENT CONNECTED
+[2026-12-03 08:12:34.567]: Info: CLIENT DISCONNECTED
+[2026-12-03 08:20:00.000]: Info: New streaming session started [active sessions: 1]
+[2026-12-03 08:35:12.345]: Info: CLIENT DISCONNECTED
+[2026-12-03 08:36:00.000]: Info: CLIENT CONNECTED
+'@ | Out-File -FilePath $logPath -Encoding utf8
+
+$last = Get-LastDisconnectTime -LogPath $logPath
+Assert-Equal '2026-12-03 08:35:12' $last.ToString('yyyy-MM-dd HH:mm:ss') 'last CLIENT DISCONNECTED parsed'
+
+$emptyLog = Join-Path $fixtureDir 'sunshine-empty.log'
+'' | Out-File -FilePath $emptyLog -Encoding utf8
+Assert-Equal $null (Get-LastDisconnectTime -LogPath $emptyLog) 'no disconnect in log -> null'
+
+Assert-Equal $null (Get-LastDisconnectTime -LogPath (Join-Path $fixtureDir 'no-such.log')) 'missing log -> null'
+
+# --- 接缝 2：断连后阈值判定（含等于）---
+$now = [datetime]'2026-12-03 09:00:00'
+$d10 = [datetime]'2026-12-03 08:50:00'
+$d09 = [datetime]'2026-12-03 08:49:00'
+
+Assert-Equal $false (Test-ShouldCloseOnDisconnect -DisconnectTime $d10 -Now $now -ThresholdMinutes 10 -GameRunning $true)  'exactly 10min -> no close (strictly greater)'
+Assert-Equal $true  (Test-ShouldCloseOnDisconnect -DisconnectTime $d09 -Now $now -ThresholdMinutes 10 -GameRunning $true)  '11min -> close'
+Assert-Equal $false (Test-ShouldCloseOnDisconnect -DisconnectTime $d09 -Now $now -ThresholdMinutes 10 -GameRunning $false) 'game absent -> no close'
+Assert-Equal $false (Test-ShouldCloseOnDisconnect -DisconnectTime $null -Now $now -ThresholdMinutes 10 -GameRunning $true) 'no disconnect -> no close'
+Assert-Equal $false (Test-ShouldCloseOnDisconnect -DisconnectTime ([datetime]'2026-12-03 09:05:00') -Now $now -ThresholdMinutes 10 -GameRunning $true) 'future disconnect -> no close'
+
+# --- 接缝 2b：启动基准——历史断连不得触发（防止脚本一启动就关游戏）---
+$watchStart = [datetime]'2026-12-03 08:45:00'
+Assert-Equal $false (Test-ShouldCloseOnDisconnect -DisconnectTime ([datetime]'2026-12-03 08:04:50') -Now $now -ThresholdMinutes 10 -GameRunning $true -WatchStart $watchStart) 'disconnect BEFORE watch start -> no close (stale log)'
+Assert-Equal $false (Test-ShouldCloseOnDisconnect -DisconnectTime ([datetime]'2026-12-03 08:44:59') -Now $now -ThresholdMinutes 10 -GameRunning $true -WatchStart $watchStart) 'disconnect 1s before watch start -> no close'
+Assert-Equal $true  (Test-ShouldCloseOnDisconnect -DisconnectTime ([datetime]'2026-12-03 08:49:00') -Now $now -ThresholdMinutes 10 -GameRunning $true -WatchStart $watchStart) 'disconnect after watch start -> close'
+Assert-Equal $false (Test-ShouldCloseOnDisconnect -DisconnectTime $d10 -Now $now -ThresholdMinutes 10 -GameRunning $true -WatchStart ([datetime]'2026-12-03 08:55:00')) 'disconnect after start but under threshold -> no close'
+
+# --- 接缝 2c：重连后必须撤销断连倒计时（当前有活动串流就绝不关）---
+Assert-Equal $false (Test-ShouldCloseOnDisconnect -DisconnectTime $d09 -Now $now -ThresholdMinutes 10 -GameRunning $true -WatchStart $watchStart -StreamActive $true) 'stream reconnected after disconnect -> no close even past threshold'
+
+$activeLog = Join-Path $fixtureDir 'sunshine-reconnected.log'
+@'
+[2026-12-03 12:10:02.008]: Info: CLIENT CONNECTED
+[2026-12-03 12:12:29.399]: Info: CLIENT DISCONNECTED
+[2026-12-03 12:12:33.008]: Info: CLIENT CONNECTED
+'@ | Out-File -FilePath $activeLog -Encoding utf8
+Assert-Equal $true (Test-IsStreamActive -LogPath $activeLog) 'last event is CONNECTED -> stream active'
+
+$idleLog = Join-Path $fixtureDir 'sunshine-idle.log'
+@'
+[2026-12-03 12:10:02.008]: Info: CLIENT CONNECTED
+[2026-12-03 12:12:29.399]: Info: CLIENT DISCONNECTED
+'@ | Out-File -FilePath $idleLog -Encoding utf8
+Assert-Equal $false (Test-IsStreamActive -LogPath $idleLog) 'last event is DISCONNECTED -> stream not active'
+Assert-Equal $false (Test-IsStreamActive -LogPath (Join-Path $fixtureDir 'no-such.log')) 'missing log -> stream not active'
+
+# --- 接缝 2d：断连后重新打开的游戏不得再被关（按进程启动时间筛选）---
+function New-FakeGameProcess {
+    param([int]$Id, [object]$StartTime)
+    $props = [ordered]@{ Id = $Id; HasExited = $false }
+    if ($null -ne $StartTime) { $props['StartTime'] = $StartTime }
+    return [pscustomobject]$props
+}
+
+$dcTime = [datetime]'2026-12-03 18:06:49'
+$beforeDc = New-FakeGameProcess -Id 1001 -StartTime ([datetime]'2026-12-03 18:00:00')
+$afterDc = New-FakeGameProcess -Id 1002 -StartTime ([datetime]'2026-12-03 18:20:00')
+$closable = @(Get-ClosableProcesses -Processes @($beforeDc, $afterDc) -DisconnectTime $dcTime)
+Assert-Equal 1 $closable.Count 'process restarted AFTER disconnect is excluded'
+Assert-Equal 1001 $closable[0].Id 'process already running BEFORE disconnect stays closable'
+
+$noStart = New-FakeGameProcess -Id 1003 -StartTime $null
+$guarded = @(Get-ClosableProcesses -Processes @($noStart) -DisconnectTime $dcTime)
+Assert-Equal 0 $guarded.Count 'unreadable StartTime -> skipped, never closed blindly'
+
+$noDc = @(Get-ClosableProcesses -Processes @($beforeDc) -DisconnectTime $null)
+Assert-Equal 0 $noDc.Count 'no disconnect time -> nothing closable'
+
+# --- 接缝 3：进程名与关闭顺序（复用已验证逻辑）---
+$names = @(Get-GenshinProcessNames)
+Assert-Equal 'YuanShen' $names[0] 'target is YuanShen (CN server)'
+Assert-Equal 1 @($names).Count 'exactly one target'
+
+$script:log = @()
+function New-FakeProcess {
+    param([bool]$CloseWorks)
+    $p = [pscustomobject]@{ HasExited = $false; KillCalled = $false; CloseWorks = $CloseWorks }
+    $p | Add-Member -MemberType ScriptMethod -Name CloseMainWindow -Value {
+        $script:log += 'CloseMainWindow'; return $this.CloseWorks
+    }
+    $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+        param([int]$Ms); $script:log += "WaitForExit:$Ms"; return $this.CloseWorks
+    }
+    $p | Add-Member -MemberType ScriptMethod -Name Kill -Value {
+        $script:log += 'Kill'; $this.KillCalled = $true
+    }
+    return $p
+}
+$script:log = @()
+$gp = New-FakeProcess -CloseWorks $true
+Invoke-GameClose -Processes @($gp) -GraceSeconds 15
+Assert-Equal 'CloseMainWindow,WaitForExit:15000' ($script:log -join ',') 'graceful close first'
+
+$script:log = @()
+$sp = New-FakeProcess -CloseWorks $false
+Invoke-GameClose -Processes @($sp) -GraceSeconds 15
+Assert-Equal 'CloseMainWindow,WaitForExit:15000,Kill' ($script:log -join ',') 'kill after timeout'
+
+# --- 接缝 4：关原神后必须唤醒物理屏（Sunshine V+ 后台划掉不会自动恢复）---
+$src = Get-Content -LiteralPath $scriptFile -Raw
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokens, [ref]$parseErrors)
+Assert-Equal 0 $parseErrors.Count 'stream-close script parses without errors'
+
+$calls = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
+$names = @($calls | ForEach-Object { $_.GetCommandName() })
+$closeIdx = [array]::IndexOf($names, 'Invoke-GameClose')
+$wakeIdx  = [array]::IndexOf($names, 'Invoke-PhysicalDisplayWake')
+Assert-Equal $true ($wakeIdx -ge 0) 'wake function is called in watcher'
+Assert-Equal $true ($closeIdx -ge 0 -and $wakeIdx -gt $closeIdx) 'wake is called AFTER closing Genshin'
+Assert-Equal $true ($src -match 'SC_MONITORPOWER') 'uses SC_MONITORPOWER to wake display'
+Assert-Equal $true ($src -match '0xf170|0xF170') 'SC_MONITORPOWER constant is 0xF170'
+Assert-Equal $true ($src -match 'MONITOR_ON|-\s*1') 'sends monitor-on signal (-1)'
+
+# --- 接缝 5：运行日志落盘（隐藏窗口 stdout 不可见，必须写文件才能查证）---
+$watchLog = Join-Path $fixtureDir 'watcher-test.log'
+if (Test-Path $watchLog) { Remove-Item -LiteralPath $watchLog -Force }
+Write-WatcherLog -Message 'watcher started' -LogPath $watchLog
+Write-WatcherLog -Message 'closing Genshin' -LogPath $watchLog
+$lines = @(Get-Content -LiteralPath $watchLog)
+Assert-Equal 2 $lines.Count 'two log lines appended'
+Assert-Equal $true ($lines[0] -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} watcher started$') 'log line has timestamp prefix'
+Assert-Equal $true ($lines[1] -match 'closing Genshin') 'second message preserved'
+
+# 关键节点必须写日志：启动、关闭、唤醒
+$logCalls = @($names | Where-Object { $_ -eq 'Write-WatcherLog' })
+Assert-Equal $true ($logCalls.Count -ge 4) 'watcher logs at key points (start/close/wake/error)'
+Assert-Equal $true ($src -match '\-LogPath\s+\$WatcherLogPath') 'log file path is configurable via param'
+
+# --- 接缝 6：单实例锁（Stop/Start 任务时旧进程可能残留，两个实例并存会用老规则误关）---
+$watcherFns = @($ast.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-StreamCloseWatcher'
+}, $true))
+Assert-Equal 1 $watcherFns.Count 'Start-StreamCloseWatcher is defined once'
+Assert-Equal $true ($watcherFns[0].Body.Extent.Text -match 'Mutex') 'watcher takes a single-instance lock before polling'
+Assert-Equal $true ($watcherFns[0].Body.Extent.Text -match 'WaitOne\(0\)') 'lock is non-blocking: duplicate instance exits instead of queueing'
+
+Write-Host ''
+Write-Host "RESULT  passes=$($script:passes) failures=$($script:failures)"
+if ($script:failures -gt 0) { exit 1 }
+exit 0
