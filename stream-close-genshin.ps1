@@ -97,10 +97,44 @@ function Test-IsStreamActive {
     return ($lastConnect -gt $lastDisconnect)
 }
 
+function Test-ClientEndedStream {
+    <#
+    .SYNOPSIS 判断断连是不是用户主动结束会话（在客户端点了「断开连接」）。
+    .NOTES
+        手机划掉 App 或网络掉线时，Sunshine 只写一行 CLIENT DISCONNECTED 就没了；
+        手动断开时客户端会追发 cancel 请求，V+ 随后销毁虚拟显示器并恢复物理屏设置。
+        两类事件任一在断连后的窗口内出现，即视为用户主动交还机器——多半是回到
+        物理屏继续玩，此时不能关游戏。
+    #>
+    param(
+        [string]$LogPath,
+        [AllowNull()][object]$DisconnectTime,
+        [int]$WindowSeconds = 60
+    )
+    if ($null -eq $DisconnectTime) { return $false }
+    if (-not (Test-Path $LogPath -PathType Leaf)) { return $false }
+
+    $disconnect = [datetime]$DisconnectTime
+    $deadline = $disconnect.AddSeconds($WindowSeconds)
+    $pattern = '^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\]: Info: (Cancel request from IP|显示设备配置已恢复)'
+    foreach ($line in (Get-Content -LiteralPath $LogPath -ErrorAction SilentlyContinue)) {
+        if ($line -match $pattern) {
+            $parsed = [datetime]::MinValue
+            if ([datetime]::TryParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss',
+                    [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+                if ($parsed -ge $disconnect -and $parsed -le $deadline) { return $true }
+            }
+        }
+    }
+    return $false
+}
+
 function Test-ShouldCloseOnDisconnect {
     <#
     .SYNOPSIS 断连满阈值、游戏在跑、无活动串流、且断连发生在 watcher 启动之后才返回 true。
-    .NOTES WatchStart 挡掉历史断连；StreamActive 挡掉短暂断连后重连的场景。
+    .NOTES WatchStart 挡掉历史断连；StreamActive 挡掉短暂断连后重连的场景；
+           ClientEndedStream 挡掉用户手动断开、回到物理屏继续玩的情况。
     #>
     param(
         [AllowNull()][object]$DisconnectTime,
@@ -108,9 +142,11 @@ function Test-ShouldCloseOnDisconnect {
         [int]$ThresholdMinutes,
         [bool]$GameRunning,
         [datetime]$WatchStart,
-        [bool]$StreamActive = $false
+        [bool]$StreamActive = $false,
+        [bool]$ClientEndedStream = $false
     )
     if ($StreamActive) { return $false }
+    if ($ClientEndedStream) { return $false }
     if ($null -eq $DisconnectTime) { return $false }
     if (-not $GameRunning) { return $false }
     $disconnect = [datetime]$DisconnectTime
@@ -211,6 +247,7 @@ function Start-StreamCloseWatcher {
     }
 
     $watchStart = Get-Date
+    $lastSkipReported = $null
     $startMsg = "watcher started at $($watchStart.ToString('yyyy-MM-dd HH:mm:ss')): disconnect>${DisconnectMinutes}min poll=${PollSeconds}s grace=${GraceSeconds}s target=$(Get-GenshinProcessNames)"
     Write-Host $startMsg
     Write-WatcherLog -Message $startMsg -LogPath $WatcherLogPath
@@ -219,13 +256,16 @@ function Start-StreamCloseWatcher {
         try {
             $disconnect = Get-LastDisconnectTime -LogPath $LogPath
             $streamActive = Test-IsStreamActive -LogPath $LogPath
+            # 手动点「断开连接」时 V+ 会恢复物理屏，人多半回到本地接着玩，不能关。
+            $clientEnded = Test-ClientEndedStream -LogPath $LogPath -DisconnectTime $disconnect
             $procs = Get-GenshinProcesses
             # 只处理断连前就在跑的进程：断连后重开的游戏说明人回来了，不关。
             $closable = @(Get-ClosableProcesses -Processes $procs -DisconnectTime $disconnect)
             $now = Get-Date
-            if (Test-ShouldCloseOnDisconnect -DisconnectTime $disconnect -Now $now `
-                    -ThresholdMinutes $DisconnectMinutes -GameRunning ($closable.Count -gt 0) `
-                    -WatchStart $watchStart -StreamActive $streamActive) {
+            $shouldClose = Test-ShouldCloseOnDisconnect -DisconnectTime $disconnect -Now $now `
+                -ThresholdMinutes $DisconnectMinutes -GameRunning ($closable.Count -gt 0) `
+                -WatchStart $watchStart -StreamActive $streamActive -ClientEndedStream $clientEnded
+            if ($shouldClose) {
                 $mins = [math]::Round(($now - $disconnect).TotalMinutes, 1)
                 $closeMsg = "disconnected ${mins}min ago, closing Genshin ($($closable.Count) closable / $($procs.Count) running)"
                 Write-Host "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $closeMsg"
@@ -236,6 +276,19 @@ function Start-StreamCloseWatcher {
                 Write-WatcherLog -Message $wakeMsg -LogPath $WatcherLogPath
                 Invoke-PhysicalDisplayWake
                 Write-WatcherLog -Message "physical display wake signal sent" -LogPath $WatcherLogPath
+            } elseif ($clientEnded -and $lastSkipReported -ne $disconnect) {
+                # 客户端主动结束会话是唯一阻止关闭的原因时，补一条日志说明为什么没关，
+                # 同一断连只记一次。复核走同一个判定函数，避免把阈值规则写第二遍。
+                $wouldCloseWithoutClientEnd = Test-ShouldCloseOnDisconnect -DisconnectTime $disconnect -Now $now `
+                    -ThresholdMinutes $DisconnectMinutes -GameRunning ($closable.Count -gt 0) `
+                    -WatchStart $watchStart -StreamActive $streamActive -ClientEndedStream $false
+                if ($wouldCloseWithoutClientEnd) {
+                    $lastSkipReported = $disconnect
+                    $mins = [math]::Round(($now - $disconnect).TotalMinutes, 1)
+                    $skipMsg = "client ended session ${mins}min ago, keeping Genshin running"
+                    Write-Host "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $skipMsg"
+                    Write-WatcherLog -Message $skipMsg -LogPath $WatcherLogPath
+                }
             }
         } catch {
             $errMsg = "poll failed: $($_.Exception.Message)"

@@ -1,0 +1,5 @@
+[2026-12-04 14:34:44.303]: Info: CLIENT DISCONNECTED
+[2026-12-04 14:34:44.304]: Info: Stopping streaming session 15 [client_uuid=5AC5, reason=control_disconnect]
+[2026-12-04 14:34:49.114]: Info: Cancel request from IP: 192.168.1.100, Port: 36638
+[2026-12-04 14:34:49.115]: Info: Global app cancel accepted; stopping all streaming sessions asynchronously
+[2026-12-04 14:34:50.886]: Info: 显示设备配置已恢复

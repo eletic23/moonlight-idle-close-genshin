@@ -118,14 +118,21 @@ Start-ScheduledTask -TaskName StreamCloseGenshin
 [2026-12-03 08:35:12.345]: Info: Stopping streaming session 1 [reason=control_disconnect]
 ```
 
-每轮判定要同时满足四个条件才动手：
+每轮判定要同时满足五个条件才动手：
 
 1. **断连发生在 watcher 启动之后** —— 否则脚本一启动就会拿日志里的旧断连算阈值，立刻关掉正在玩的游戏
 2. **当前没有活动串流** —— 比较最后一次 `CLIENT CONNECTED` 与 `CLIENT DISCONNECTED` 谁更晚。短暂断连后重连（实测断 4 秒重连）会撤销倒计时
 3. **存在断连前就已经在跑的原神进程** —— 进程启动时间必须早于断连时刻
 4. **断连时长严格大于阈值**
+5. **这次断连不是客户端主动结束的** —— 手动点「断开连接」时客户端会追发 cancel 请求、V+ 随后恢复物理屏设置，任一在断连后 60 秒内出现就不动手
 
 第 3 条同时解决了一个隐蔽的重复触发问题：关掉原神之后重新手动打开它，新进程的启动时间晚于断连时刻，所以不会被再关一次。判断依据是进程启动时间而不是「已处理」状态文件——重启电脑后天然有效，也不怕状态文件丢失。
+
+第 5 条是后补的，起因是一次真实误伤：手动断开 Moonlight 切到物理屏继续玩，脚本分不清「用户主动断开」和「手机划掉走人」，10 分钟后照样关。
+
+区分办法只能靠日志。本机实测 11 次断连中，`Cancel request from IP` 与 `显示设备配置已恢复` 各出现 4 次且完全配对——**手动断开必然带这两条，手机划掉一条都没有**。用 60 秒窗口把它们和断连时刻绑定，就是可靠判据，比读显示器电源状态靠谱（`WmiMonitorBasicDisplayParams.Active` 熄屏时仍是 `True`，实测无用）。
+
+代价写在[已知限制](#已知限制)里：手动断开后直接走人，这次不会被关。
 
 有一次关闭动作发生过、但原神进程仍然存在（多开或强杀失败），下一轮会继续处理，不会漏关。
 
@@ -177,17 +184,18 @@ SendMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1)
 1. **断连后延迟判定，且重连可撤销**。现存方案都是断连立即动手。手机切后台、Wi-Fi 抖一下、V+ 短暂重连，都会瞬间触发——对一个「要关掉正在跑的游戏」的动作来说太激进。
 2. **只关断连前已启动的进程**。没找到先例。它顺便解决了「关掉后本地重开又被关」这个缺陷，而且不需要落盘状态。
 3. **结束后唤醒物理屏**。没找到任何方案做这件事——它们大多面向虚拟显示器（`ensure_secondary`），主机本来就没有物理屏要救。
-4. **面向 Windows 的完整闭环**：检测、延迟、优雅关闭、唤醒、单实例、运行日志、54 项测试，是一个装完就能用的计划任务，而不是一段示例。
+4. **面向 Windows 的完整闭环**：检测、延迟、优雅关闭、唤醒、单实例、运行日志、63 项测试，是一个装完就能用的计划任务，而不是一段示例。
 
 如果只需要「结束会话让 undo 命令生效」，[那个 gist](https://gist.github.com/KaiStarkk/d6a6cb2b1b45bf18ab626c5be2ac60d6) 更直接。它用 Sunshine 官方的 `/api/apps/close` 而不是杀进程，好处是不必知道游戏进程名。代价是要在本地存 Web UI 凭据，而且只能关「由 Sunshine 启动的 app」——本项目对本地直接启动的游戏同样有效。
 
 ## 验证与排障
 
-运行日志默认在脚本同目录的 `stream-close-watcher.log`，只有 6 种行：
+运行日志默认在脚本同目录的 `stream-close-watcher.log`，只有 7 种行：
 
 ```
 watcher started at ...                         启动（含当前参数）
 disconnected 10.4min ago, closing Genshin      触发关闭
+client ended session 10.4min ago, keeping ...  客户端主动结束会话，保留游戏
 Genshin closed, waking physical display        已关完，开始唤醒
 physical display wake signal sent              唤醒信号已发出
 another watcher instance is running, exiting   另一个实例占着单实例锁，本实例退出
@@ -219,20 +227,21 @@ Get-ScheduledTaskInfo -TaskName StreamCloseGenshin | Select-Object LastRunTime, 
 - **唤醒不保证成功**。`SC_MONITORPOWER` 是广播，无法拿到结果。
 - **不保存游戏进度**。原神自动存档，但正在过场动画 / 联机时被关可能丢一点进度。阈值别设太短。
 - **手动点「断开连接」也会触发**。脚本不区分「手机划掉」和「主动断开」，两者都算断连。
-- **断连后转头在电脑前接着玩，也会被关**。判定只看「断连满阈值」和「有断连前就启动的进程」。从手机切回本地显示器继续玩，原神进程启动时间仍早于断连时刻，到点照样关。人在电脑前时把阈值调大，或先 `Stop-ScheduledTask`。
+- **手动断开后直接走人，这次不会关**。判据把「客户端主动结束会话」当成「人回到本地」，此时宁可不关。手机划掉 / 网络掉线不受影响，照常关。
+- **非主动断开后自己唤醒屏幕接着玩，仍会被关**。比如网络抖动导致断连（客户端没发 cancel、V+ 也没恢复显示），你手动点亮屏幕继续玩，10 分钟后照样关。要避免就把阈值调大，或先 `Stop-ScheduledTask`。
 - **Sunshine 崩溃不写日志 → 不触发**。
 - **重载必须走 `-Action install`**。手动 `Stop-ScheduledTask` 可能残留旧进程，它占住单实例锁会让新实例直接退出，任务看着是 Running 但没人轮询。
 
 ## 测试
 
-脚本自带 45 项测试（自写断言，无 Pester 依赖），退出码 0 = 全绿：
+脚本自带 63 项测试（自写断言，无 Pester 依赖），退出码 0 = 全绿：
 
 ```powershell
-pwsh -NoProfile -File .\tests\stream-close.tests.ps1          # 31 项
-pwsh -NoProfile -File .\tests\install-stream-close.tests.ps1  # 14 项
+pwsh -NoProfile -File .\tests\stream-close.tests.ps1          # 47 项
+pwsh -NoProfile -File .\tests\install-stream-close.tests.ps1  # 16 项
 ```
 
-覆盖：日志解析、阈值边界、重连保护、启动基准、关闭顺序、唤醒调用、日志落盘、任务动作构造（`conhost --headless`）。
+覆盖：日志解析、阈值边界、重连保护、启动基准、客户端主动结束判定、关闭顺序、唤醒调用、日志落盘、任务动作构造（`conhost --headless`）。
 
 ## 为什么用 `conhost --headless` 而不是 `-WindowStyle Hidden`
 

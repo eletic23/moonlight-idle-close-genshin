@@ -85,6 +85,51 @@ $idleLog = Join-Path $fixtureDir 'sunshine-idle.log'
 Assert-Equal $false (Test-IsStreamActive -LogPath $idleLog) 'last event is DISCONNECTED -> stream not active'
 Assert-Equal $false (Test-IsStreamActive -LogPath (Join-Path $fixtureDir 'no-such.log')) 'missing log -> stream not active'
 
+# --- 接缝 2e：手动断开切物理屏不得关游戏（客户端主动结束会话）---
+$ceLog = Join-Path $fixtureDir 'sunshine-client-ended.log'
+@'
+[2026-12-04 14:34:44.303]: Info: CLIENT DISCONNECTED
+[2026-12-04 14:34:44.304]: Info: Stopping streaming session 15 [client_uuid=5AC5, reason=control_disconnect]
+[2026-12-04 14:34:49.114]: Info: Cancel request from IP: 192.168.1.100, Port: 36638
+[2026-12-04 14:34:49.115]: Info: Global app cancel accepted; stopping all streaming sessions asynchronously
+[2026-12-04 14:34:50.886]: Info: 显示设备配置已恢复
+'@ | Out-File -FilePath $ceLog -Encoding utf8
+$dcManual = [datetime]'2026-12-04 14:34:44'
+
+Assert-Equal $true  (Test-ClientEndedStream -LogPath $ceLog -DisconnectTime $dcManual -WindowSeconds 60) 'cancel request right after disconnect -> client ended stream'
+Assert-Equal $false (Test-ClientEndedStream -LogPath $ceLog -DisconnectTime ([datetime]'2026-12-04 14:40:00') -WindowSeconds 60) 'cancel request BEFORE the window -> not client ended'
+
+# 只有显示恢复、没有 cancel 请求，同样算主动结束
+$ceLog2 = Join-Path $fixtureDir 'sunshine-display-restored.log'
+@'
+[2026-12-04 15:00:00.000]: Info: CLIENT DISCONNECTED
+[2026-12-04 15:00:06.000]: Info: 显示设备配置已恢复
+'@ | Out-File -FilePath $ceLog2 -Encoding utf8
+Assert-Equal $true (Test-ClientEndedStream -LogPath $ceLog2 -DisconnectTime ([datetime]'2026-12-04 15:00:00') -WindowSeconds 60) 'display restored right after disconnect -> client ended stream'
+
+# 手机划掉 App：两条日志都没有
+$ceLog3 = Join-Path $fixtureDir 'sunshine-swiped.log'
+@'
+[2026-12-04 16:00:00.000]: Info: CLIENT DISCONNECTED
+[2026-12-04 16:00:30.000]: Warning: No active session found for client: "Xiaomi 14 Pro-v+"
+'@ | Out-File -FilePath $ceLog3 -Encoding utf8
+Assert-Equal $false (Test-ClientEndedStream -LogPath $ceLog3 -DisconnectTime ([datetime]'2026-12-04 16:00:00') -WindowSeconds 60) 'app swiped away -> not client ended'
+
+# 显示恢复发生在窗口之外（6 分钟后），不算
+$ceLog4 = Join-Path $fixtureDir 'sunshine-late-restore.log'
+@'
+[2026-12-04 17:00:00.000]: Info: CLIENT DISCONNECTED
+[2026-12-04 17:06:20.000]: Info: 显示设备配置已恢复
+'@ | Out-File -FilePath $ceLog4 -Encoding utf8
+Assert-Equal $false (Test-ClientEndedStream -LogPath $ceLog4 -DisconnectTime ([datetime]'2026-12-04 17:00:00') -WindowSeconds 60) 'display restored 6min later -> outside window, not client ended'
+
+Assert-Equal $false (Test-ClientEndedStream -LogPath $ceLog3 -DisconnectTime $null -WindowSeconds 60) 'no disconnect time -> not client ended'
+Assert-Equal $false (Test-ClientEndedStream -LogPath (Join-Path $fixtureDir 'no-such.log') -DisconnectTime $dcManual -WindowSeconds 60) 'missing log -> not client ended'
+
+# 判定开关：客户端主动结束会话时，即使超阈值也不关
+Assert-Equal $false (Test-ShouldCloseOnDisconnect -DisconnectTime $d09 -Now $now -ThresholdMinutes 10 -GameRunning $true -WatchStart $watchStart -ClientEndedStream $true) 'client ended stream -> never close even past threshold'
+Assert-Equal $true  (Test-ShouldCloseOnDisconnect -DisconnectTime $d09 -Now $now -ThresholdMinutes 10 -GameRunning $true -WatchStart $watchStart -ClientEndedStream $false) 'client did not end stream -> still closes'
+
 # --- 接缝 2d：断连后重新打开的游戏不得再被关（按进程启动时间筛选）---
 function New-FakeGameProcess {
     param([int]$Id, [object]$StartTime)
