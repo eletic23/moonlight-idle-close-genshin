@@ -1,6 +1,6 @@
 <#
 测试：串流断开后自动关闭原神
-接缝：Get-LastDisconnectTime / Test-ShouldCloseOnDisconnect / Get-GenshinProcesses / Invoke-GameClose
+接缝：Get-LastDisconnectTime / Test-ShouldCloseOnDisconnect / Get-TargetProcesses / Invoke-GameClose
 运行：pwsh -NoProfile -File tests/stream-close.tests.ps1
 退出码：0 = 全绿，1 = 有失败
 #>
@@ -153,7 +153,7 @@ $noDc = @(Get-ClosableProcesses -Processes @($beforeDc) -DisconnectTime $null)
 Assert-Equal 0 $noDc.Count 'no disconnect time -> nothing closable'
 
 # --- 接缝 3：进程名与关闭顺序（复用已验证逻辑）---
-$names = @(Get-GenshinProcessNames)
+$names = @(Get-TargetProcessNames)
 Assert-Equal 'YuanShen' $names[0] 'target is YuanShen (CN server)'
 Assert-Equal 1 @($names).Count 'exactly one target'
 
@@ -222,6 +222,44 @@ $watcherFns = @($ast.FindAll({
 Assert-Equal 1 $watcherFns.Count 'Start-StreamCloseWatcher is defined once'
 Assert-Equal $true ($watcherFns[0].Body.Extent.Text -match 'Mutex') 'watcher takes a single-instance lock before polling'
 Assert-Equal $true ($watcherFns[0].Body.Extent.Text -match 'WaitOne\(0\)') 'lock is non-blocking: duplicate instance exits instead of queueing'
+
+# --- 接缝 7：目标进程名可配置 ---
+# 背景：原来硬编码 YuanShen，国际服（GenshinImpact）和其他游戏用户完全用不了。
+$defaultNames = @(Get-TargetProcessNames)
+Assert-Equal 1 $defaultNames.Count 'default target is a single process'
+Assert-Equal 'YuanShen' $defaultNames[0] 'default target is YuanShen (CN client)'
+
+$exeNames = @(Get-TargetProcessNames -ProcessName 'GenshinImpact.exe')
+Assert-Equal 1 $exeNames.Count 'single custom target accepted'
+Assert-Equal 'GenshinImpact' $exeNames[0] 'trailing .exe is stripped (Get-Process expects bare name)'
+
+$multiNames = @(Get-TargetProcessNames -ProcessName 'GenshinImpact,YuanShen')
+Assert-Equal 2 $multiNames.Count 'comma separated list splits into 2 targets'
+Assert-Equal $true ($multiNames -contains 'GenshinImpact' -and $multiNames -contains 'YuanShen') 'both targets kept'
+
+$dedupNames = @(Get-TargetProcessNames -ProcessName 'YuanShen', 'YuanShen.exe', ' yuanshen ')
+Assert-Equal 1 $dedupNames.Count 'duplicates and whitespace collapse into one target'
+
+$emptyNames = @(Get-TargetProcessNames -ProcessName 'YuanShen', '', '   ')
+Assert-Equal 1 $emptyNames.Count 'blank entries are dropped instead of passed to Get-Process'
+
+# 无匹配进程时必须真的返回 0 个：Get-Process 拿不到结果时若用 unary comma 包装，
+# 调用方的 Count 会假性变成 1，导致"明明没开游戏却判定为在跑"。
+$none = @(Get-TargetProcesses -ProcessName 'NoSuchProcessXyz123')
+Assert-Equal 0 $none.Count 'missing target returns zero processes, not a wrapped empty array'
+
+# 当前测试进程本身一定存在，用来验证参数真的传到了 Get-Process
+$self = @(Get-TargetProcesses -ProcessName 'pwsh')
+Assert-Equal $true ($self.Count -ge 1) 'custom target resolves to a real running process'
+
+# 两处调用必须把用户给的名字传下去，否则改了名字也不生效
+$forwardCount = ([regex]::Matches($src, '-ProcessName\s+\$ProcessName')).Count
+Assert-Equal $true ($forwardCount -ge 2) 'poll loop and startup log both forward -ProcessName'
+
+# 空的目标列表必须当场失败：否则脚本会安静地跑一整晚，什么都不关，用户还以为在保护。
+$watcherBody = $watcherFns[0].Body.Extent.Text
+Assert-Equal $true ($watcherBody -match '没有有效') 'blank target list aborts instead of silently watching nothing'
+Assert-Equal $true ($watcherBody.IndexOf('没有有效') -lt $watcherBody.IndexOf('Mutex')) 'target check runs BEFORE taking the lock (misconfig surfaces immediately)'
 
 Write-Host ''
 Write-Host "RESULT  passes=$($script:passes) failures=$($script:failures)"

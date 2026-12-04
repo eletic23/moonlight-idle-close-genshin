@@ -17,10 +17,15 @@
 .PARAMETER WatcherLogPath
     本脚本的运行日志路径，默认脚本同目录的 stream-close-watcher.log。
     隐藏窗口运行时 stdout 不可见，关键动作必须落盘才能查证。
+.PARAMETER ProcessName
+    要关闭的进程名，默认 YuanShen（国服原神）。国际服写 GenshinImpact。
+    支持逗号分隔多个（如 GenshinImpact,YuanShen），.exe 后缀会自动去掉。
 .EXAMPLE
     pwsh -NoProfile -File stream-close-genshin.ps1
 .EXAMPLE
     pwsh -NoProfile -File stream-close-genshin.ps1 -DisconnectMinutes 5 -PollSeconds 10
+.EXAMPLE
+    pwsh -NoProfile -File stream-close-genshin.ps1 -ProcessName GenshinImpact
 #>
 param(
     [ValidateRange(1, 1440)]
@@ -30,7 +35,8 @@ param(
     [ValidateRange(1, 300)]
     [int]$GraceSeconds = 15,
     [string]$LogPath = 'C:\Program Files\Sunshine\config\sunshine.log',
-    [string]$WatcherLogPath = (Join-Path $PSScriptRoot 'stream-close-watcher.log')
+    [string]$WatcherLogPath = (Join-Path $PSScriptRoot 'stream-close-watcher.log'),
+    [string[]]$ProcessName = @('YuanShen')
 )
 
 Set-StrictMode -Version Latest
@@ -155,18 +161,38 @@ function Test-ShouldCloseOnDisconnect {
     return (($Now - $disconnect).TotalMinutes -gt $ThresholdMinutes)
 }
 
-function Get-GenshinProcessNames {
-    <# .SYNOPSIS 目标进程名集合：国服游戏本体，不含启动器与国际服。 #>
-    return @('YuanShen')
+function Get-TargetProcessNames {
+    <#
+    .SYNOPSIS 把 -ProcessName 规整成可直接喂给 Get-Process 的名字集合。
+    .NOTES 三种写法都接受：显式数组、逗号或分号分隔的字符串、带 .exe 后缀的名字。
+           去空、去重、去 .exe 后缀——把空字符串传给 Get-Process 会直接抛错，必须在这里挡掉。
+           去重用 Sort-Object -Unique：它大小写不敏感，与 Get-Process -Name 的匹配行为一致
+           （Select-Object -Unique 是大小写敏感的，会把 YuanShen 和 yuanshen 当成两个）。
+           可能返回 0 个，所以不用 unary comma；调用方必须用 @() 收集。
+    #>
+    param([string[]]$ProcessName = @('YuanShen'))
+    $collected = foreach ($raw in $ProcessName) {
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        foreach ($part in ($raw -split '[,;]')) {
+            $name = $part.Trim() -replace '\.exe$', ''
+            if ($name) { $name }
+        }
+    }
+    return @($collected | Sort-Object -Unique)
 }
 
-function Get-GenshinProcesses {
+function Get-TargetProcesses {
     <#
-    .SYNOPSIS 返回国神进程数组，恒为 array 类型（0/1/N 个元素）。
-    .NOTES unary comma 阻止 PowerShell 展开数组，调用方 .Count 才可靠。
+    .SYNOPSIS 返回目标进程数组，恒为 array 类型（0/1/N 个元素）。
+    .NOTES 有进程时用 unary comma 阻止 PowerShell 展开，调用方 .Count 才可靠；
+           但一个都没有时直接 return 不输出——`return ,$empty` 会让调用方
+           @() 收集出「1 个元素（空数组）」，Count 假性为 1。
     #>
-    $names = Get-GenshinProcessNames
+    param([string[]]$ProcessName = @('YuanShen'))
+    $names = @(Get-TargetProcessNames -ProcessName $ProcessName)
+    if ($names.Count -eq 0) { return }
     $procs = @(Get-Process -Name $names -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return }
     return ,$procs
 }
 
@@ -233,6 +259,17 @@ function Invoke-PhysicalDisplayWake {
 }
 
 function Start-StreamCloseWatcher {
+    # 先校验目标进程名，再拿锁：配置错要立刻暴露，不能因为锁被占而安静退出，
+    # 也不能拿着一份空名单跑一整晚（那样等于什么都没保护，用户还以为它在工作）。
+    $resolvedTargets = @(Get-TargetProcessNames -ProcessName $ProcessName)
+    if ($resolvedTargets.Count -eq 0) {
+        $badMsg = "没有有效的目标进程名（-ProcessName 为空或只有空白），退出"
+        Write-Host $badMsg
+        Write-WatcherLog -Message $badMsg -LogPath $WatcherLogPath
+        throw $badMsg
+    }
+    $resolvedTargets = $resolvedTargets -join ','
+
     # 单实例锁：任务 Stop/Start 时旧的 conhost --headless 包装进程不保证被杀干净，
     # 两个实例并存会让旧代码继续按老规则关游戏（实测踩过）。拿不到锁就直接退出。
     $instanceLock = $null
@@ -248,7 +285,7 @@ function Start-StreamCloseWatcher {
 
     $watchStart = Get-Date
     $lastSkipReported = $null
-    $startMsg = "watcher started at $($watchStart.ToString('yyyy-MM-dd HH:mm:ss')): disconnect>${DisconnectMinutes}min poll=${PollSeconds}s grace=${GraceSeconds}s target=$(Get-GenshinProcessNames)"
+    $startMsg = "watcher started at $($watchStart.ToString('yyyy-MM-dd HH:mm:ss')): disconnect>${DisconnectMinutes}min poll=${PollSeconds}s grace=${GraceSeconds}s target=$resolvedTargets"
     Write-Host $startMsg
     Write-WatcherLog -Message $startMsg -LogPath $WatcherLogPath
 
@@ -258,7 +295,7 @@ function Start-StreamCloseWatcher {
             $streamActive = Test-IsStreamActive -LogPath $LogPath
             # 手动点「断开连接」时 V+ 会恢复物理屏，人多半回到本地接着玩，不能关。
             $clientEnded = Test-ClientEndedStream -LogPath $LogPath -DisconnectTime $disconnect
-            $procs = Get-GenshinProcesses
+            $procs = @(Get-TargetProcesses -ProcessName $ProcessName)
             # 只处理断连前就在跑的进程：断连后重开的游戏说明人回来了，不关。
             $closable = @(Get-ClosableProcesses -Processes $procs -DisconnectTime $disconnect)
             $now = Get-Date

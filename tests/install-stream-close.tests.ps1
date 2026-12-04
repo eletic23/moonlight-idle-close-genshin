@@ -54,6 +54,25 @@ Assert-Equal $true $spec.Arguments.Contains('"C:\Program Files\PowerShell\7\pwsh
 Assert-Equal $true $spec.Arguments.Contains('-File "C:\Users\X\WorkDir\stream-close-genshin.ps1"') 'quotes script path (space safe)'
 Assert-Equal $false $spec.Arguments.Contains('-WindowStyle') 'launch line does not rely on -WindowStyle Hidden'
 
+# --- 接缝：目标进程名写进任务命令行 ---
+# 背景：主脚本支持 -ProcessName，但安装器若不把它写进任务动作，
+#       重装/重启后任务仍按 YuanShen 启动，国际服用户改了等于没改。
+Assert-Equal $true $spec.Arguments.Contains('-ProcessName "YuanShen"') 'default target is pinned explicitly in the task action'
+
+$cnSpec = Get-LaunchSpec -PwshPath 'C:\Program Files\PowerShell\7\pwsh.exe' `
+    -ScriptPath 'C:\Users\X\WorkDir\stream-close-genshin.ps1' `
+    -ConhostPath 'C:\Windows\System32\conhost.exe' -ProcessName 'GenshinImpact'
+Assert-Equal $true $cnSpec.Arguments.Contains('-ProcessName "GenshinImpact"') 'custom target is forwarded to the task action'
+
+$multiSpec = Get-LaunchSpec -PwshPath 'C:\Program Files\PowerShell\7\pwsh.exe' `
+    -ScriptPath 'C:\Users\X\WorkDir\stream-close-genshin.ps1' `
+    -ConhostPath 'C:\Windows\System32\conhost.exe' -ProcessName 'GenshinImpact', 'YuanShen'
+Assert-Equal $true $multiSpec.Arguments.Contains('-ProcessName "GenshinImpact,YuanShen"') 'multiple targets join with comma'
+
+# 安装器自身必须暴露这个参数，并把它传进 Get-LaunchSpec
+Assert-Equal $true ($allText -match '\[string\[\]\]\$ProcessName') 'installer exposes -ProcessName parameter'
+Assert-Equal $true ($allText -match '-ProcessName\s+\$ProcessName') 'installer passes -ProcessName into Get-LaunchSpec'
+
 # --- 接缝：重装时清理残留 watcher ---
 # 背景：Stop-ScheduledTask 不保证杀掉 conhost --headless 包装的 pwsh（实测两次都残留），
 #       残留实例会占着单实例锁，新实例直接退出 → 任务显示 Running 但实际没人轮询。

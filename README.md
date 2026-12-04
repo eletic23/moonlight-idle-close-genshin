@@ -51,7 +51,7 @@ sequenceDiagram
 - Windows 10 / 11
 - **PowerShell 7**（`pwsh`，不是系统自带的 5.1）
 - **Sunshine**，建议 Foundation Sunshine（AlkaidLab fork）——V+ 的虚拟显示器 / 虚拟鼠标来自这个 fork
-- 原神国服（进程名 `YuanShen.exe`；国际服是 `GenshinImpact.exe`，见[已知限制](#已知限制)）
+- 一个游戏，默认是原神国服（`YuanShen`）；国际服 `GenshinImpact`，其他游戏用 `-ProcessName` 改，见[配置](#配置)
 - 脚本以**登录用户**身份运行，不是服务（唤醒显示器需要交互桌面）
 
 ## 快速开始
@@ -97,7 +97,26 @@ Start-ScheduledTask -TaskName StreamCloseGenshin
 
 ## 配置
 
-直接改 `stream-close-genshin.ps1` 的参数默认值，或注册任务时在 `Get-LaunchSpec` 里追加参数。
+参数在**注册任务时**指定，会写进计划任务命令行，登录自启后仍然生效；临时试跑则直接传给脚本。
+
+注册时用 `-ProcessName` 指定目标，它会写进计划任务命令行，登录自启后仍然生效：
+
+```powershell
+# 国际服
+pwsh -NoProfile -File .\install-stream-close.ps1 -ProcessName GenshinImpact
+
+# 同时盯两个（多开 / 国服国际服都装了）
+pwsh -NoProfile -File .\install-stream-close.ps1 -ProcessName GenshinImpact,YuanShen
+
+# 换成别的游戏，比如戴森球计划
+pwsh -NoProfile -File .\install-stream-close.ps1 -ProcessName DSPGameSteam
+```
+
+进程名就是任务管理器「详细信息」里那一列，不用加 `.exe`（加了也会自动去掉）。不知道叫什么就开游戏后跑一次：
+
+```powershell
+Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object Name, MainWindowTitle
+```
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -106,6 +125,7 @@ Start-ScheduledTask -TaskName StreamCloseGenshin
 | `-GraceSeconds` | 15 | `CloseMainWindow()` 后等多久再强杀，1–300 |
 | `-LogPath` | `C:\Program Files\Sunshine\config\sunshine.log` | Sunshine 日志路径 |
 | `-WatcherLogPath` | 脚本同目录 `stream-close-watcher.log` | 本脚本运行日志 |
+| `-ProcessName` | `YuanShen` | 目标进程名，支持逗号分隔多个、自动去 `.exe` |
 
 想少等一会，把 `-DisconnectMinutes` 调到 3–5，别低于 2：手机切后台、网络抖动导致的短断连会误伤。
 
@@ -204,7 +224,7 @@ SendMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1)
 1. **断连后延迟判定，且重连可撤销**。现存方案都是断连立即动手。手机切后台、Wi-Fi 抖一下、V+ 短暂重连，都会瞬间触发——对一个「要关掉正在跑的游戏」的动作来说太激进。
 2. **只关断连前已启动的进程**。没找到先例。它顺便解决了「关掉后本地重开又被关」这个缺陷，而且不需要落盘状态。
 3. **结束后唤醒物理屏**。没找到任何方案做这件事——它们大多面向虚拟显示器（`ensure_secondary`），主机本来就没有物理屏要救。
-4. **面向 Windows 的完整闭环**：检测、延迟、优雅关闭、唤醒、单实例、运行日志、63 项测试，是一个装完就能用的计划任务，而不是一段示例。
+4. **面向 Windows 的完整闭环**：检测、延迟、优雅关闭、唤醒、单实例、运行日志、81 项测试，是一个装完就能用的计划任务，而不是一段示例。
 
 如果只需要「结束会话让 undo 命令生效」，[那个 gist](https://gist.github.com/KaiStarkk/d6a6cb2b1b45bf18ab626c5be2ac60d6) 更直接。它用 Sunshine 官方的 `/api/apps/close` 而不是杀进程，好处是不必知道游戏进程名。代价是要在本地存 Web UI 凭据，而且只能关「由 Sunshine 启动的 app」——本项目对本地直接启动的游戏同样有效。
 
@@ -243,22 +263,22 @@ Get-ScheduledTaskInfo -TaskName StreamCloseGenshin | Select-Object LastRunTime, 
 
 - **只支持 Windows + 已登录的交互会话**。注册成服务或 S4U（不管用户是否登录）会跑进 session 0，没有桌面，关窗口和点亮屏幕全部失效。
 - **依赖 Sunshine 日志格式**。上游改了措辞（`CLIENT DISCONNECTED`）脚本就失效，需要同步改正则。
-- **只认 `YuanShen`**（国服）。国际服改成 `GenshinImpact`，见 `Get-GenshinProcessNames`。
+- **每轮轮询读整个 Sunshine 日志**。本机 2.5 MB / 1.3 万行时单次约几十毫秒，可忽略；但 `sunshine.log` 不会自动轮转，长期运行会长到几十 MB，建议偶尔清理（Sunshine 重启时会重建）。
 - **唤醒不保证成功**。`SC_MONITORPOWER` 是广播，无法拿到结果。
 - **不保存游戏进度**。原神自动存档，但正在过场动画 / 联机时被关可能丢一点进度。阈值别设太短。
 - **手动点「断开连接」不会触发关闭**（这是第 5 条判据的效果）。但代价是：手动断开后直接走人，这一轮不会被关，要等下一次真实断连。
 - **非主动断开后自己唤醒屏幕接着玩，仍会被关**。比如网络抖动导致断连（客户端没发 cancel、V+ 也没恢复显示），手动点亮屏幕继续玩，10 分钟后照样关。要避免就把阈值调大，或先 `Stop-ScheduledTask`。
 - **Sunshine 崩溃不写日志 → 不触发**。
-- **每轮轮询读整个 Sunshine 日志**。本机 2.5 MB / 1.3 万行时单次约几十毫秒，可忽略；但 `sunshine.log` 不会自动轮转，长期运行会长到几十 MB，建议偶尔清理（Sunshine 重启时会重建）。
+- **`-ProcessName` 只按名字匹配，不看安装路径**。两个同名进程会被一起关。名字写错（不存在）是安全的——永远不会关任何东西，启动日志里的 `target=` 可以核对。
 - **重载必须走 `-Action install`**。手动 `Stop-ScheduledTask` 可能残留旧进程，它占住单实例锁会让新实例直接退出，任务看着是 Running 但没人轮询。
 
 ## 测试
 
-脚本自带 63 项测试（自写断言，无 Pester 依赖），退出码 0 = 全绿：
+脚本自带 81 项测试（自写断言，无 Pester 依赖），退出码 0 = 全绿：
 
 ```powershell
-pwsh -NoProfile -File .\tests\stream-close.tests.ps1          # 47 项
-pwsh -NoProfile -File .\tests\install-stream-close.tests.ps1  # 16 项
+pwsh -NoProfile -File .\tests\stream-close.tests.ps1          # 60 项
+pwsh -NoProfile -File .\tests\install-stream-close.tests.ps1  # 21 项
 ```
 
 覆盖：日志解析、阈值边界、重连保护、启动基准、客户端主动结束判定、关闭顺序、唤醒调用、日志落盘、任务动作构造（`conhost --headless`）。
