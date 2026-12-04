@@ -130,7 +130,27 @@ Start-ScheduledTask -TaskName StreamCloseGenshin
 
 第 5 条是后补的，起因是一次真实误伤：手动断开 Moonlight 切到物理屏继续玩，脚本分不清「用户主动断开」和「手机划掉走人」，10 分钟后照样关。
 
-区分办法只能靠日志。本机实测 11 次断连中，`Cancel request from IP` 与 `显示设备配置已恢复` 各出现 4 次且完全配对——**手动断开必然带这两条，手机划掉一条都没有**。用 60 秒窗口把它们和断连时刻绑定，就是可靠判据，比读显示器电源状态靠谱（`WmiMonitorBasicDisplayParams.Active` 熄屏时仍是 `True`，实测无用）。
+区分办法只能靠日志。`CLIENT DISCONNECTED` 这一行本身不带信息——手动断开和手机划掉的 `reason` 都是 `control_disconnect`，完全一样。能区分的是紧随其后的两条：
+
+- `Cancel request from IP: ...`（客户端主动追发的取消请求）
+- `显示设备配置已恢复`（V+ 随后把显示设置还原，物理屏被点亮）
+
+判据把它们限制在**断连后 60 秒内**。这个窗口不是凭感觉定的。本机 12 次断连、5 次 cancel 的实际分布是：
+
+| 距最近一次断连 | 次数 | 场景 |
+|---|---|---|
+| 2 秒 / 5 秒 | 2 | 客户端点「退出串流」，紧贴断连 |
+| 3.6 分钟后 | 1 | 重连前清场（7 秒后就建立了新会话） |
+| 6 分钟后 | 1 | 另一台设备（不同 IP）发来的取消 |
+| 16 小时后 | 1 | 客户端启动时的残留请求，当时根本没有活动会话 |
+
+**只有前两次是真正的「退出串流」**，其余三次都发生在会话早已结束之后，属于客户端自身行为。如果判据写成「出现过 cancel 就算」，后面三次会造成误判；限定 60 秒后，噪音全部被排除，而真实的手动退出（秒级到达）一次不漏。
+
+失败方向也是安全的：万一某次掉线时客户端恰好发来 cancel 且落在窗口内，结果是不关游戏（漏关），而不是关掉正在玩的游戏。
+
+比读显示器电源状态靠谱得多：`WmiMonitorBasicDisplayParams.Active` 在熄屏时仍然是 `True`（实测三个阶段都是 `True`），它只反映 EDID 连接，跟 DPMS 电源无关。
+
+端到端验证过一次真实场景：手动断开 → 切到本地物理屏继续玩 → 10 分钟阈值到点时判定为「不关」，运行日志写下 `client ended session 10min ago, keeping Genshin running`，游戏进程未受影响。那次断连晚于 watcher 启动、进程早于断连、可关进程数为 1，五个前置条件都成立，没有一条是靠「恰好没东西可关」蒙过去的。
 
 代价写在[已知限制](#已知限制)里：手动断开后直接走人，这次不会被关。
 
@@ -195,7 +215,7 @@ SendMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1)
 ```
 watcher started at ...                         启动（含当前参数）
 disconnected 10.4min ago, closing Genshin      触发关闭
-client ended session 10.4min ago, keeping ...  客户端主动结束会话，保留游戏
+client ended session 10min ago, keeping Genshin running  客户端主动结束会话，保留游戏
 Genshin closed, waking physical display        已关完，开始唤醒
 physical display wake signal sent              唤醒信号已发出
 another watcher instance is running, exiting   另一个实例占着单实例锁，本实例退出
@@ -226,10 +246,10 @@ Get-ScheduledTaskInfo -TaskName StreamCloseGenshin | Select-Object LastRunTime, 
 - **只认 `YuanShen`**（国服）。国际服改成 `GenshinImpact`，见 `Get-GenshinProcessNames`。
 - **唤醒不保证成功**。`SC_MONITORPOWER` 是广播，无法拿到结果。
 - **不保存游戏进度**。原神自动存档，但正在过场动画 / 联机时被关可能丢一点进度。阈值别设太短。
-- **手动点「断开连接」也会触发**。脚本不区分「手机划掉」和「主动断开」，两者都算断连。
-- **手动断开后直接走人，这次不会关**。判据把「客户端主动结束会话」当成「人回到本地」，此时宁可不关。手机划掉 / 网络掉线不受影响，照常关。
-- **非主动断开后自己唤醒屏幕接着玩，仍会被关**。比如网络抖动导致断连（客户端没发 cancel、V+ 也没恢复显示），你手动点亮屏幕继续玩，10 分钟后照样关。要避免就把阈值调大，或先 `Stop-ScheduledTask`。
+- **手动点「断开连接」不会触发关闭**（这是第 5 条判据的效果）。但代价是：手动断开后直接走人，这一轮不会被关，要等下一次真实断连。
+- **非主动断开后自己唤醒屏幕接着玩，仍会被关**。比如网络抖动导致断连（客户端没发 cancel、V+ 也没恢复显示），手动点亮屏幕继续玩，10 分钟后照样关。要避免就把阈值调大，或先 `Stop-ScheduledTask`。
 - **Sunshine 崩溃不写日志 → 不触发**。
+- **每轮轮询读整个 Sunshine 日志**。本机 2.5 MB / 1.3 万行时单次约几十毫秒，可忽略；但 `sunshine.log` 不会自动轮转，长期运行会长到几十 MB，建议偶尔清理（Sunshine 重启时会重建）。
 - **重载必须走 `-Action install`**。手动 `Stop-ScheduledTask` 可能残留旧进程，它占住单实例锁会让新实例直接退出，任务看着是 Running 但没人轮询。
 
 ## 测试
